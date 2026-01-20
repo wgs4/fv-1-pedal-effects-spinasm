@@ -1,0 +1,217 @@
+
+;
+; -- HARMONIC SINE-WAVE TREMOLO
+;
+; -- an independent pedal effect
+;
+; -- sine-wave based amplitude (volume) modulation
+; -- on two copies of the input: one with a HPF, the other with a LPF
+; -- only outputing the mix of the two modified wet signals
+; -- (also does both Left and Right at the same level simultaneously)
+
+; POT0 -- "SPLIT": The frequency at which to split the HPF and LPF (and they'll use the same "line")
+; POT1 -- "SPEED": Speed - the rate of the volume shifts; 0 = slowest (no effect?), 1 = fastest
+; POT2 -- "DEPTH": Depth - the depth/amplitude of the effect, from 0 = none to 1 = full
+;
+; -- Currently 103 instructions
+
+
+; -- LABEL SETUP
+equ SPLITIN      pot0   ; -- actual value of Pot #0 (0 to 1)
+equ SPEEDIN      pot1   ; -- actual value of Pot #1 (0 to 1)
+equ DEPTHIN      pot2   ; -- actual value of Pot #2 (0 to 1)
+equ LIN          adcl   ; -- actual L-channel input (-1 to 1)
+equ RIN          adcr   ; -- actual R-channel input (-1 to 1)
+equ LOUT         dacl   ; -- actual L-channel output (-1 to 1)
+equ ROUT         dacr   ; -- actual R-channel output (-1 to 1)
+
+; -- REGISTERS
+equ LSHIFT       reg1   ; -- the L-channel input, after being modulated appropriately
+equ RSHIFT       reg2   ; -- the R-channel input, after being modulated appropriately
+equ SPLSMOOTH    reg3   ; -- the smoothed split
+equ SPDSMOOTH    reg4   ; -- the smoothed speed
+equ DEPSMOOTH    reg5   ; -- the smoothed depth
+equ MODAMT       reg6   ; -- the actual amount of modulation for LPF (-1 to 1)
+equ INVMOD       reg7   ; -- the inverse of the modulation amount, used for HPF (-1 to 1)
+
+equ LPF_STATE_L  reg8   ; -- 
+equ LPF_STATE_R  reg9   ; -- 
+equ HPF_STATE_L  reg10  ; --
+equ HPF_STATE_R  reg11  ; -- 
+
+equ L_HI         reg12  ; -- the copy of the L channel to have the HPF applied
+equ L_LO         reg13  ; -- the copy of the L channel to have the LPF applied
+equ L_MIX        reg14  ; -- the mix of both modulated copies for L
+equ R_HI         reg15  ; -- the copy of the R channel to have the HPF applied
+equ R_LO         reg16  ; -- the copy of the R channel to have the LPF applied
+equ R_MIX        reg17  ; -- the mix of both modulated copies for R
+
+equ TEMP_PACC    reg18  ; -- a temporary "pseudo-PACC" to emulate filter instructions
+
+equ TWO          1.9999 ; -- effectively 2.0 for various operations
+equ SMOOTHAMT    0.001  ; -- moderate smoothing; 0.01 is responsive but not zippery, 0.00015 is laggy
+equ MASTERGAIN   0.5    ; -- a value to control the final output volume (-2 to 2)
+
+equ WAVE_VALUE   reg31  ; -- the current "raw" value of the waveform (-1 to 1)
+
+equ MIN_SPLIT    0.0376 ; -- about 200 Hz
+equ MAX_SPLIT    0.3185 ; -- about 2000 Hz
+equ SPLIT_DIFF   0.2809 ; -- just MAX_SPLIT - MIN_SPLIT
+equ FREQ_DROP   -1.0    ; -- shelf dropoff of -infinity dB
+
+
+; -- INITIALIZATION (10 instructions)
+skp run,START
+; -- store all our initial values for smoothing
+clr
+wrax SPLSMOOTH, 0   ; -- store it as the previous smoothed value
+wrax SPDSMOOTH, 0   ; -- store it as the previous smoothed value
+wrax DEPSMOOTH, 0   ; -- store it as the previous smoothed value
+; -- initialize filter states
+wrax LPF_STATE_L, 0
+wrax LPF_STATE_R, 0
+wrax HPF_STATE_L, 0
+wrax HPF_STATE_R, 0
+; -- init wave generator
+wlds SIN0, 0, 32767 ; -- both square and sine wave use a sine LFO: freq of 0, full amplitude
+
+
+START:
+; -- SMOOTH THE POTS (12 instructions)
+; -- first the SPLIT frequency cutoff
+ldax SPLITIN              ; -- load in the new split
+sof SPLIT_DIFF, MIN_SPLIT ; -- scale it to between our desired limits
+rdfx SPLSMOOTH,SMOOTHAMT  ; -- smooth the new SPLIT with the previous smoothed value
+wrax SPLSMOOTH, 0         ; -- store back in the new smoothed value, then clear ACC
+; -- next the SPEED
+ldax SPEEDIN             ; -- load in the new speed
+mulx SPEEDIN             ; -- square it for a nicer control
+rdfx SPDSMOOTH,SMOOTHAMT ; -- smooth the new SPEED with the previous smoothed value
+wrax SPDSMOOTH, 0        ; -- store back in as the new smoothed value, then clear ACC
+; -- finally the DEPTH
+ldax DEPTHIN             ; -- load in the new depth
+mulx DEPTHIN             ; -- square it for a nicer control
+rdfx DEPSMOOTH,SMOOTHAMT ; -- smooth the new DEPTH with the previous smoothed value
+wrax DEPSMOOTH, 0        ; -- store back in as the new smoothed value
+
+
+; -- SETUP LFO RATE & CONVERSION (4 instructions)
+ldax SPDSMOOTH     ; -- get the speed/rate
+wrax SIN0_RATE, 0  ; -- write the sine wave rate
+cho rdal, SIN0     ; -- get the current state of the sine oscillator (-1 to 1)
+wrax WAVE_VALUE, 1 ; -- store temporarily, then leave in to save a step
+
+
+MODULATE:
+; -- DETERMINE ACTUAL MODULATION AMOUNT (6 instructions)
+;ldax WAVE_VALUE    ; -- load the actual wave value to get the modulation amount (-1 to 1)
+mulx DEPSMOOTH     ; -- multiply by the smoothed depth to get the actual modulation amount (-depth to depth)
+wrax MODAMT, 0     ; -- store as the actual modulation amount for LPF
+ldax WAVE_VALUE    ; -- reload the wave value (-1 to 1)
+sof -1, 0          ; -- invert
+mulx DEPSMOOTH     ; -- multiply by the smoothed depth to get the inverse modulation amount
+wrax INVMOD, 0     ; -- store as the inverse modulation for HPF
+
+
+; -- APPLY THE FILTERS TO EACH THREAD (40 instructions)
+; -- first the LPF of the L channel
+; -- emulate "rdfx LPF_STATE_L, SPLSMOOTH", incl. storing initial ACC as a pseudo-PACC
+ldax LIN
+wrax TEMP_PACC, 1
+rdax LPF_STATE_L, -1
+mulx SPLSMOOTH
+rdax LPF_STATE_L, 1
+; -- emulate "wrlx LPF_STATE_L, FREQ_DROP", taking into account the pseudo-PACC
+wrax LPF_STATE_L, 1
+ldax TEMP_PACC
+rdax LPF_STATE_L, -1
+sof FREQ_DROP, 0
+rdax TEMP_PACC, 1 ; -- should NOT be "rdax LPF_STATE_L, 1" like I had before
+wrax L_LO, 0 ; -- write final filtered input to L_LO for later use
+; -- next the HPF of the L channel
+; -- emulate "rdfx HPF_STATE_L, SPLSMOOTH"
+ldax LIN
+wrax TEMP_PACC, 1
+rdax HPF_STATE_L, -1
+mulx SPLSMOOTH
+rdax HPF_STATE_L, 1
+; -- emulate "wrhx HPF_STATE_L, FREQ_DROP"
+wrax HPF_STATE_L, 1
+sof FREQ_DROP, 0
+rdax TEMP_PACC, 1
+wrax L_HI, 0 ; -- write final filtered input to L_HI for later use
+; -- now the LPF of the R channel
+; -- emulate "rdfx LPF_STATE_R, SPLSMOOTH", incl. storing initial ACC as a pseudo-PACC
+ldax RIN
+wrax TEMP_PACC, 1
+rdax LPF_STATE_R, -1
+mulx SPLSMOOTH
+rdax LPF_STATE_R, 1
+; -- emulate "wrlx LPF_STATE_R, FREQ_DROP", taking into account the pseudo-PACC
+wrax LPF_STATE_R, 1
+ldax TEMP_PACC
+rdax LPF_STATE_R, -1
+sof FREQ_DROP, 0
+rdax TEMP_PACC, 1
+wrax R_LO, 0 ; -- write final filtered input to R_LO for later use
+; -- finally the HPF of the R channel
+; -- emulate "rdfx HPF_STATE_R, SPLSMOOTH"
+ldax RIN
+wrax TEMP_PACC, 1
+rdax HPF_STATE_R, -1
+mulx SPLSMOOTH
+rdax HPF_STATE_R, 1
+; -- emulate "wrhx HPF_STATE_R, FREQ_DROP"
+wrax HPF_STATE_R, 1
+sof FREQ_DROP, 0
+rdax TEMP_PACC, 1
+wrax R_HI, 0 ; -- write final filtered input to R_HI for later use
+
+
+; -- MODULATE THE THREADS (20 instructions)
+; -- first the low sounds (modulate directly)
+ldax L_LO
+sof 0.5, 0
+mulx MODAMT
+rdax L_LO, 0.5
+wrax L_LO, 0
+ldax R_LO
+sof 0.5, 0
+mulx MODAMT
+rdax R_LO, 0.5
+wrax R_LO, 0
+; -- then the high sounds (modulate inversely)
+ldax L_HI
+sof 0.5, 0
+mulx INVMOD
+rdax L_HI, 0.5
+wrax L_HI, 0
+ldax R_HI
+sof 0.5, 0
+mulx INVMOD
+rdax R_HI, 0.5
+wrax R_HI, 0
+
+
+; -- INTEGRATE HI & LO FOR EACH CHANNEL, APPLY MASTERGAIN (8 instructions)
+; -- do a linear sum of LO & HI for the L channel
+ldax L_LO
+sof MASTERGAIN, 0
+rdax L_HI, MASTERGAIN
+wrax L_MIX, 0
+; -- do a linear sum of LO & HI for the R channel
+ldax R_LO
+sof MASTERGAIN, 0
+rdax R_HI, MASTERGAIN
+wrax R_MIX, 1 ; -- save in ACC to save a step
+
+
+; -- WRITE WET SIGNALS TO OUTPUT (3 instructions)
+; -- first R channel
+;ldax R_MIX
+wrax ROUT, 0
+; -- next L channel
+ldax L_MIX
+wrax LOUT, 0
+
+; -- END
